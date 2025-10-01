@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Tasa BCV Sinc.
  * Description: Sincroniza la tasa oficial BCV USD→VES (y opcional EUR→VES) dentro de una ventana horaria. Sólo persiste si cambia por encima de un delta mínimo. Empuja a FOX/WOOCS y expone REST y prueba visual.
- * Version:     1.1.1
+ * Version:     1.1.2
  * Author:      ClubSamsVE – DevOps
  * License:     GPLv2 or later
  */
@@ -80,7 +80,59 @@ final class TBCS_Plugin {
         $o = self::get_opts();
         return (float)( $symbol==='EUR' ? ($o['rate_eur'] ?: 0) : ($o['rate_usd'] ?: 0) );
     }
+    private static function woocs_get_currencies(){
+        if (class_exists('WOOCS')) {
+            global $WOOCS;
+            if (is_object($WOOCS) && method_exists($WOOCS, 'get_currencies')) {
+                return $WOOCS->get_currencies();
+            }
+        }
+        $opt = get_option('woocs');
+        return is_array($opt) ? $opt : [];
+    }
+    private static function woocs_find_bolivar_code(){
+        $currs = self::woocs_get_currencies();
+        foreach (['VES','VEF'] as $code) {
+            if (isset($currs[$code])) return $code;
+        }
+        foreach ($currs as $code => $meta) {
+            $name = strtoupper($meta['name'] ?? $code);
+            if (strpos($name, 'VEF') !== false || strpos($name, 'VES') !== false || strpos($name, 'BOLIVAR') !== false) {
+                return $code;
+            }
+        }
+        return null;
+    }
+    private static function woocs_update_rate($bolivarCode, $rate){
+        $currs = self::woocs_get_currencies();
+        if (!$bolivarCode || !isset($currs[$bolivarCode])) return false;
+
+        $currs[$bolivarCode]['rate'] = (float)$rate;
+
+        if (class_exists('WOOCS')) {
+            global $WOOCS;
+            if (is_object($WOOCS) && method_exists($WOOCS, 'set_currencies')) {
+                $WOOCS->set_currencies($currs);
+            } else {
+                update_option('woocs', $currs, false);
+            }
+        } else {
+            update_option('woocs', $currs, false);
+        }
+        return true;
+    }
+    private static function woocs_read_rate($bolivarCode){
+        $currs = self::woocs_get_currencies();
+        if ($bolivarCode && isset($currs[$bolivarCode]) && isset($currs[$bolivarCode]['rate'])) {
+            return (float)$currs[$bolivarCode]['rate'];
+        }
+        return null;
+    }
     static function get_fox_rate($symbol){
+        $bolivar = self::woocs_find_bolivar_code();
+        $woocs = self::woocs_read_rate($bolivar);
+        if (!is_null($woocs)) return $woocs;
+
         $t = ($symbol==='EUR') ? get_transient(self::FOX_T_EUR) : get_transient(self::FOX_T_USD);
         return (is_array($t) && isset($t['rate'])) ? (float)$t['rate'] : null;
     }
@@ -217,6 +269,15 @@ final class TBCS_Plugin {
         ];
         $key = ($symbol === 'EUR') ? self::FOX_T_EUR : self::FOX_T_USD;
         set_transient($key, $payload, DAY_IN_SECONDS);
+
+        $bolivar = self::woocs_find_bolivar_code();
+        if ($bolivar) {
+            $ok = self::woocs_update_rate($bolivar, $rate);
+            self::log('WOOCS push '.$bolivar.'='.$rate.' ok='.($ok ? '1' : '0'));
+        } else {
+            self::log('WOOCS push: no se encontró código VES/VEF en la configuración');
+        }
+
         do_action('tbcs_pushed_rate', $symbol, $payload);
         return $payload;
     }
@@ -415,6 +476,7 @@ final class TBCS_Plugin {
 
             <div class="notice notice-info" style="padding:10px;">
               <p><strong>Hora del servidor:</strong> <?php echo esc_html(date('Y-m-d H:i:s')); ?> (<?php echo esc_html(date_default_timezone_get()); ?>)</p>
+              <p><strong>Unix time:</strong> <?php echo esc_html(time()); ?> &nbsp; <strong>TZ PHP:</strong> <?php echo esc_html(date_default_timezone_get()); ?></p>
               <p><strong>Hora local (plugin):</strong> <?php echo esc_html($nowT->format('Y-m-d H:i:s')); ?> (<?php echo esc_html($tz_plugin); ?>)</p>
               <p><strong>Ventana:</strong> <?php echo esc_html($opts['window_start'].' – '.$opts['window_end']); ?> —
                  <strong>¿en ventana?</strong> <?php echo $inW ? '<span style="color:green;">Sí</span>' : '<span style="color:#a00;">No</span>'; ?></p>
