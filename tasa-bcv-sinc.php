@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Tasa BCV Sinc.
  * Description: Sincroniza la tasa oficial BCV USD→VES (y opcional EUR→VES) dentro de una ventana horaria. Sólo persiste si cambia por encima de un delta mínimo. Empuja a FOX/WOOCS y expone REST y prueba visual.
- * Version:     1.1.5
+ * Version:     1.1.7
  * Author:      ClubSamsVE – DevOps
  * License:     GPLv2 or later
  */
@@ -76,6 +76,40 @@ final class TBCS_Plugin {
         $file = trailingslashit(self::log_dir()) . self::LOG_FILE;
         @file_put_contents($file, '['.date_i18n('c').'] '.$msg.PHP_EOL, FILE_APPEND);
     }
+    static function log_entries($limit=200, $filterDay=null){
+        $file = trailingslashit(self::log_dir()) . self::LOG_FILE;
+        if (!file_exists($file)) return ['entries'=>[], 'days'=>[]];
+        $raw = @file($file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+        if (!$raw) return ['entries'=>[], 'days'=>[]];
+
+        // mirar más líneas para poblar días disponibles
+        $slice = array_slice($raw, -max($limit*4, 800));
+        $days  = [];
+        $entries = [];
+
+        foreach (array_reverse($slice) as $line) { // recientes primero
+            if (!preg_match('/\[(.*?)\]\s*(.*)/', $line, $m)) continue;
+            $ts  = $m[1];
+            $msg = $m[2];
+            $day = substr($ts, 0, 10);
+            $days[$day] = true;
+            if ($filterDay && $day !== $filterDay) continue;
+            $entries[] = ['ts'=>$ts, 'msg'=>$msg, 'day'=>$day, 'kind'=>self::log_kind($msg)];
+            if (count($entries) >= $limit) break;
+        }
+        krsort($days);
+        return ['entries'=>$entries, 'days'=>array_keys($days)];
+    }
+    private static function log_kind($msg){
+        $m = strtoupper($msg);
+        if (strpos($m, 'SYNC') !== false) return 'SYNC';
+        if (strpos($m, 'NOCHANGE') !== false) return 'NOCHANGE';
+        if (strpos($m, 'FALLBACK') !== false) return 'FALLBACK';
+        if (strpos($m, 'ERROR') !== false) return 'ERROR';
+        if (strpos($m, 'HTTP') !== false || strpos($m, 'STATUS') !== false) return 'HTTP';
+        if (strpos($m, 'WOOCS') !== false) return 'WOOCS';
+        return 'INFO';
+    }
     static function get_saved_rate($symbol){
         $o = self::get_opts();
         return (float)( $symbol==='EUR' ? ($o['rate_eur'] ?: 0) : ($o['rate_usd'] ?: 0) );
@@ -121,6 +155,22 @@ final class TBCS_Plugin {
         }
         return true;
     }
+    private static function woocs_update_currency_rate($code, $rate){
+        $currs = self::woocs_get_currencies();
+        if (!$code || !isset($currs[$code])) return false;
+        $currs[$code]['rate'] = (float)$rate;
+        if (class_exists('WOOCS')) {
+            global $WOOCS;
+            if (is_object($WOOCS) && method_exists($WOOCS, 'set_currencies')) {
+                $WOOCS->set_currencies($currs);
+            } else {
+                update_option('woocs', $currs, false);
+            }
+        } else {
+            update_option('woocs', $currs, false);
+        }
+        return true;
+    }
     private static function woocs_read_rate($bolivarCode){
         $currs = self::woocs_get_currencies();
         if ($bolivarCode && isset($currs[$bolivarCode]) && isset($currs[$bolivarCode]['rate'])) {
@@ -128,10 +178,25 @@ final class TBCS_Plugin {
         }
         return null;
     }
+    private static function woocs_read_currency_rate($code){
+        $currs = self::woocs_get_currencies();
+        if ($code && isset($currs[$code]) && isset($currs[$code]['rate'])) {
+            return (float)$currs[$code]['rate'];
+        }
+        return null;
+    }
+    private static function round_rate($rate){
+        return round((float)$rate, 4);
+    }
     static function get_fox_rate($symbol){
-        $bolivar = self::woocs_find_bolivar_code();
-        $woocs = self::woocs_read_rate($bolivar);
-        if (!is_null($woocs)) return $woocs;
+        if ($symbol === 'USD') {
+            $bolivar = self::woocs_find_bolivar_code();
+            $woocs = self::woocs_read_rate($bolivar);
+            if (!is_null($woocs)) return $woocs;
+        } elseif ($symbol === 'EUR') {
+            $eur = self::woocs_read_currency_rate('EUR');
+            if (!is_null($eur)) return $eur;
+        }
 
         $t = ($symbol==='EUR') ? get_transient(self::FOX_T_EUR) : get_transient(self::FOX_T_USD);
         return (is_array($t) && isset($t['rate'])) ? (float)$t['rate'] : null;
@@ -280,7 +345,7 @@ final class TBCS_Plugin {
             self::log("JSON inesperado $symbol: ".$body);
             return new WP_Error('bad_json','JSON inesperado');
         }
-        $val = (float)$data['promedio']; // VES por 1 USD/EUR
+        $val = self::round_rate($data['promedio']); // VES por 1 USD/EUR
         if ($val <= 0) {
             return new WP_Error('bad_value','Promedio vacío');
         }
@@ -288,31 +353,50 @@ final class TBCS_Plugin {
     }
 
     private static function fetch_bcv_from_bcv_html($symbol){
-        $url = 'https://www.bcv.org.ve/';
-        $res = wp_remote_get($url, [
-            'timeout' => 12,
-            'headers' => ['User-Agent'=>'tbcs/1.1 (bcv html)'],
-        ]);
-        if (is_wp_error($res)) return $res;
-        $code = wp_remote_retrieve_response_code($res);
-        $body = wp_remote_retrieve_body($res);
-        if ($code !== 200 || !$body) {
-            return new WP_Error('bad_status',"Status $code");
+        $candidates = [
+            ['url'=>'https://www.bcv.org.ve/', 'sslverify'=>true],
+            // fallback si el servidor no tiene CA actualizada
+            ['url'=>'https://www.bcv.org.ve/', 'sslverify'=>false],
+            // último recurso: http plano
+            ['url'=>'http://www.bcv.org.ve/', 'sslverify'=>false],
+        ];
+        $errors = [];
+
+        foreach ($candidates as $c) {
+            $res = wp_remote_get($c['url'], [
+                'timeout'   => 12,
+                'headers'   => ['User-Agent'=>'tbcs/1.1 (bcv html)'],
+                'sslverify' => $c['sslverify'],
+            ]);
+            if (is_wp_error($res)) {
+                $errors[] = $c['url'].' => '.$res->get_error_message();
+                continue;
+            }
+            $code = wp_remote_retrieve_response_code($res);
+            $body = wp_remote_retrieve_body($res);
+            if ($code !== 200 || !$body) {
+                $errors[] = $c['url']." => Status $code";
+                continue;
+            }
+
+            $pattern = ($symbol === 'EUR')
+                ? '#<div id="euro"[^>]*>.*?<strong>\s*([0-9\.,]+)\s*</strong>#si'
+                : '#<div id="dolar"[^>]*>.*?<strong>\s*([0-9\.,]+)\s*</strong>#si';
+
+            if (!preg_match($pattern, $body, $m)) {
+                $errors[] = $c['url'].' => no se encontró tasa';
+                continue;
+            }
+
+            $rate = self::round_rate(self::normalize_latam_number($m[1]));
+            if ($rate <= 0) {
+                $errors[] = $c['url'].' => tasa inválida';
+                continue;
+            }
+            return $rate;
         }
 
-        $pattern = ($symbol === 'EUR')
-            ? '#<div id="euro"[^>]*>.*?<strong>\s*([0-9\.,]+)\s*</strong>#si'
-            : '#<div id="dolar"[^>]*>.*?<strong>\s*([0-9\.,]+)\s*</strong>#si';
-
-        if (!preg_match($pattern, $body, $m)) {
-            return new WP_Error('parse_fail','No se encontró tasa en HTML BCV');
-        }
-
-        $rate = self::normalize_latam_number($m[1]);
-        if ($rate <= 0) {
-            return new WP_Error('parse_fail','No se pudo interpretar tasa BCV');
-        }
-        return $rate;
+        return new WP_Error('parse_fail','No se pudo obtener tasa BCV: '.implode(' | ', $errors));
     }
 
     private static function normalize_latam_number($str){
@@ -322,14 +406,14 @@ final class TBCS_Plugin {
             $clean = str_replace('.', '', $clean); // quitar separadores de miles
             $clean = str_replace(',', '.', $clean); // decimal a punto
         }
-        return (float)$clean;
+        return self::round_rate($clean);
     }
 
     /** ====== Empuje a FOX/WOOCS (transient estilo FOX) ====== */
     static function push_to_fox($symbol, $rate){
         $payload = [
             'mode'    => 'fox',
-            'rate'    => (float)$rate,
+            'rate'    => self::round_rate($rate),
             'from'    => $symbol,
             'to'      => 'VES',
             'ttl'     => 0,
@@ -339,12 +423,17 @@ final class TBCS_Plugin {
         $key = ($symbol === 'EUR') ? self::FOX_T_EUR : self::FOX_T_USD;
         set_transient($key, $payload, DAY_IN_SECONDS);
 
-        $bolivar = self::woocs_find_bolivar_code();
-        if ($bolivar) {
-            $ok = self::woocs_update_rate($bolivar, $rate);
-            self::log('WOOCS push '.$bolivar.'='.$rate.' ok='.($ok ? '1' : '0'));
-        } else {
-            self::log('WOOCS push: no se encontró código VES/VEF en la configuración');
+        if ($symbol === 'USD') {
+            $bolivar = self::woocs_find_bolivar_code();
+            if ($bolivar) {
+                $ok = self::woocs_update_rate($bolivar, $payload['rate']);
+                self::log('WOOCS push '.$bolivar.'='.$payload['rate'].' ok='.($ok ? '1' : '0'));
+            } else {
+                self::log('WOOCS push: no se encontró código VES/VEF en la configuración');
+            }
+        } elseif ($symbol === 'EUR') {
+            $ok = self::woocs_update_currency_rate('EUR', $payload['rate']);
+            self::log('WOOCS push EUR='.$payload['rate'].' ok='.($ok ? '1' : '0'));
         }
 
         do_action('tbcs_pushed_rate', $symbol, $payload);
@@ -357,11 +446,11 @@ final class TBCS_Plugin {
         $now    = time();
         $opt    = [];
         if ($symbol === 'EUR') {
-            $opt['rate_eur']      = (string)$rate;
+            $opt['rate_eur']      = (string) self::round_rate($rate);
             $opt['rate_eur_time'] = $now;
             $opt['rate_src_eur']  = $source;
         } else {
-            $opt['rate_usd']      = (string)$rate;
+            $opt['rate_usd']      = (string) self::round_rate($rate);
             $opt['rate_usd_time'] = $now;
             $opt['rate_src_usd']  = $source;
         }
@@ -538,10 +627,26 @@ final class TBCS_Plugin {
         $last = (int) get_option('tbcs_last_tick', 0);
         $usd_live = self::get_live_cached('USD');
         $eur_live = self::get_live_cached('EUR');
+        $log_day  = sanitize_text_field($_GET['tbcs_log_day'] ?? wp_date('Y-m-d'));
+        $log_limit = isset($_GET['tbcs_log_limit']) ? max(5, (int)$_GET['tbcs_log_limit']) : 10;
+        $log_data = self::log_entries($log_limit, $log_day);
+        if ($log_day && !in_array($log_day, $log_data['days'], true)) $log_day = '';
         ?>
         <div class="wrap">
             <h1>Tasa BCV Sinc.</h1>
             <p>El plugin actualiza dentro de la ventana (<strong><?php echo esc_html($opts['window_start'].' - '.$opts['window_end'].' '.$tz_plugin);?></strong>) cada 5 minutos. Sólo persiste si la variación supera <code>min_delta</code>.</p>
+
+            <style>
+            .tbcs-badge{display:inline-block;padding:3px 7px;border-radius:6px;font-size:11px;font-weight:600;line-height:1;color:#0c1a2a;background:#e9eef6;border:1px solid #cfd9e6;}
+            .tbcs-kind-SYNC{color:#0b4124;background:#d8f1e3;border-color:#b8e1c8;}
+            .tbcs-kind-NOCHANGE{color:#5a5a00;background:#f4f3d6;border-color:#e1de9c;}
+            .tbcs-kind-FALLBACK{color:#5d2b00;background:#ffe8d6;border-color:#ffc89e;}
+            .tbcs-kind-ERROR{color:#7a0413;background:#ffe3e6;border-color:#f5b6bf;}
+            .tbcs-kind-HTTP{color:#0c1f45;background:#e3edff;border-color:#c3d7ff;}
+            .tbcs-kind-WOOCS{color:#3a0b58;background:#f2e4ff;border-color:#d6baff;}
+            .tbcs-kind-INFO{color:#0c1a2a;background:#e9eef6;border-color:#cfd9e6;}
+            .tbcs-log-table td, .tbcs-log-table th {vertical-align:top;}
+            </style>
 
             <div class="notice notice-info" style="padding:10px;">
               <p><strong>Hora del servidor:</strong> <?php echo esc_html(date('Y-m-d H:i:s')); ?> (<?php echo esc_html(date_default_timezone_get()); ?>)</p>
@@ -613,7 +718,7 @@ final class TBCS_Plugin {
                     <td><?php echo esc_html($ssrc ?: '—');?></td>
                     <td><?php
                       if (is_wp_error($live)) echo '<span style="color:#a00;">ERR '.esc_html($live->get_error_message()).'</span>';
-                      else echo esc_html($live['rate']).($live['cached']?' (cache 5m)':'');
+                      else echo esc_html(number_format((float)$live['rate'], 4, '.', '')).($live['cached']?' (cache 5m)':'');
                     ?></td>
                     <td><?php echo $dl;?></td>
                     <td><?php echo is_null($fox)?'—':esc_html($fox);?></td>
@@ -646,6 +751,48 @@ final class TBCS_Plugin {
                 </tbody>
             </table>
             <p style="margin-top:8px;">Log: <code><?php echo esc_html( trailingslashit(self::log_dir()).self::LOG_FILE ); ?></code></p>
+
+            <hr>
+            <h2 style="margin-top:24px;">Log diario</h2>
+            <form method="get" style="margin-bottom:12px; display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+              <input type="hidden" name="page" value="tbcs-settings">
+              <label for="tbcs_log_day" style="margin:0;">Día:</label>
+              <select name="tbcs_log_day" id="tbcs_log_day">
+                <?php foreach ($log_data['days'] as $d): ?>
+                  <option value="<?php echo esc_attr($d);?>" <?php selected($log_day, $d);?>><?php echo esc_html($d);?></option>
+                <?php endforeach;?>
+                <option value="">(todos los días)</option>
+              </select>
+              <label for="tbcs_log_limit" style="margin:0;">Máx. items:</label>
+              <input type="number" name="tbcs_log_limit" id="tbcs_log_limit" value="<?php echo esc_attr($log_limit);?>" min="5" max="300" style="width:90px;">
+              <button class="button">Ver</button>
+            </form>
+            <table class="widefat striped" style="max-width:980px;">
+              <thead>
+                <tr>
+                  <th style="width:180px;">Fecha</th>
+                  <th style="width:90px;">Tipo</th>
+                  <th>Mensaje</th>
+                </tr>
+              </thead>
+              <tbody>
+              <?php if (empty($log_data['entries'])): ?>
+                <tr><td colspan="3">Sin entradas.</td></tr>
+              <?php else:
+                foreach ($log_data['entries'] as $e):
+                  $ts_h = esc_html( wp_date('Y-m-d H:i:s', strtotime($e['ts'])) );
+                  $msg  = esc_html($e['msg']);
+                  $kind = esc_html($e['kind']);
+                  $badge_class = 'tbcs-kind-'.$kind;
+              ?>
+                <tr>
+                  <td><?php echo $ts_h;?></td>
+                  <td><span class="tbcs-badge <?php echo $badge_class;?>"><?php echo $kind;?></span></td>
+                  <td><?php echo $msg;?></td>
+                </tr>
+              <?php endforeach; endif;?>
+              </tbody>
+            </table>
         </div>
         <?php
     }
