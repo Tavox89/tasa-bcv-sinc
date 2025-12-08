@@ -78,14 +78,15 @@ final class TBCS_Plugin {
     }
     static function log_entries($limit=200, $filterDay=null){
         $file = trailingslashit(self::log_dir()) . self::LOG_FILE;
-        if (!file_exists($file)) return ['entries'=>[], 'days'=>[]];
+        if (!file_exists($file)) return ['entries'=>[], 'days'=>[], 'has_more'=>false];
         $raw = @file($file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-        if (!$raw) return ['entries'=>[], 'days'=>[]];
+        if (!$raw) return ['entries'=>[], 'days'=>[], 'has_more'=>false];
 
         // mirar más líneas para poblar días disponibles
         $slice = array_slice($raw, -max($limit*4, 800));
         $days  = [];
         $entries = [];
+        $has_more = false;
 
         foreach (array_reverse($slice) as $line) { // recientes primero
             if (!preg_match('/\[(.*?)\]\s*(.*)/', $line, $m)) continue;
@@ -95,10 +96,13 @@ final class TBCS_Plugin {
             $days[$day] = true;
             if ($filterDay && $day !== $filterDay) continue;
             $entries[] = ['ts'=>$ts, 'msg'=>$msg, 'day'=>$day, 'kind'=>self::log_kind($msg)];
-            if (count($entries) >= $limit) break;
+            if (count($entries) >= $limit) {
+                $has_more = true;
+                break;
+            }
         }
         krsort($days);
-        return ['entries'=>$entries, 'days'=>array_keys($days)];
+        return ['entries'=>$entries, 'days'=>array_keys($days), 'has_more'=>$has_more];
     }
     private static function log_kind($msg){
         $m = strtoupper($msg);
@@ -627,10 +631,26 @@ final class TBCS_Plugin {
         $last = (int) get_option('tbcs_last_tick', 0);
         $usd_live = self::get_live_cached('USD');
         $eur_live = self::get_live_cached('EUR');
-        $log_day  = sanitize_text_field($_GET['tbcs_log_day'] ?? wp_date('Y-m-d'));
+        $today     = wp_date('Y-m-d');
+        $yesterday = wp_date('Y-m-d', strtotime('-1 day'));
+        $log_quick = sanitize_text_field($_GET['tbcs_log_quick'] ?? 'today');
+        $log_day_input  = sanitize_text_field($_GET['tbcs_log_day'] ?? '');
+
+        if ($log_day_input !== '') {
+            $log_day = $log_day_input;
+            $log_quick = (!in_array($log_day_input, [$today, $yesterday], true)) ? 'custom' : ($log_day_input === $yesterday ? 'yesterday' : 'today');
+        } else {
+            if ($log_quick === 'yesterday') $log_day = $yesterday;
+            elseif ($log_quick === 'all')  $log_day = '';
+            else $log_day = $today; // default hoy
+        }
+
         $log_limit = isset($_GET['tbcs_log_limit']) ? max(5, (int)$_GET['tbcs_log_limit']) : 10;
         $log_data = self::log_entries($log_limit, $log_day);
-        if ($log_day && !in_array($log_day, $log_data['days'], true)) $log_day = '';
+        if ($log_day && !in_array($log_day, $log_data['days'], true)) {
+            $log_data['days'][] = $log_day;
+        }
+        rsort($log_data['days']);
         ?>
         <div class="wrap">
             <h1>Tasa BCV Sinc.</h1>
@@ -757,17 +777,18 @@ final class TBCS_Plugin {
             <form method="get" style="margin-bottom:12px; display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
               <input type="hidden" name="page" value="tbcs-settings">
               <label for="tbcs_log_day" style="margin:0;">Día:</label>
-              <select name="tbcs_log_day" id="tbcs_log_day">
-                <?php foreach ($log_data['days'] as $d): ?>
-                  <option value="<?php echo esc_attr($d);?>" <?php selected($log_day, $d);?>><?php echo esc_html($d);?></option>
-                <?php endforeach;?>
-                <option value="">(todos los días)</option>
+              <input type="date" name="tbcs_log_day" id="tbcs_log_day" value="<?php echo esc_attr($log_day ?: $today);?>">
+              <select name="tbcs_log_quick" onchange="if(this.value==='all'){document.getElementById('tbcs_log_day').value='';}else if(this.value==='today'){document.getElementById('tbcs_log_day').value='<?php echo esc_attr($today);?>';}else if(this.value==='yesterday'){document.getElementById('tbcs_log_day').value='<?php echo esc_attr($yesterday);?>';}" style="min-width:140px;">
+                <option value="today" <?php selected($log_quick,'today');?>>Hoy</option>
+                <option value="yesterday" <?php selected($log_quick,'yesterday');?>>Ayer</option>
+                <option value="all" <?php selected($log_quick,'all');?>>(todos)</option>
+                <option value="custom" <?php selected($log_quick,'custom');?>>Personalizado</option>
               </select>
               <label for="tbcs_log_limit" style="margin:0;">Máx. items:</label>
               <input type="number" name="tbcs_log_limit" id="tbcs_log_limit" value="<?php echo esc_attr($log_limit);?>" min="5" max="300" style="width:90px;">
               <button class="button">Ver</button>
             </form>
-            <table class="widefat striped" style="max-width:980px;">
+            <table class="widefat striped tbcs-log-table" style="max-width:980px;">
               <thead>
                 <tr>
                   <th style="width:180px;">Fecha</th>
@@ -793,6 +814,18 @@ final class TBCS_Plugin {
               <?php endforeach; endif;?>
               </tbody>
             </table>
+            <?php if ($log_data['has_more']): 
+              $next_limit = min($log_limit + 10, 500);
+              $query = [
+                'page' => 'tbcs-settings',
+                'tbcs_log_day' => $log_day,
+                'tbcs_log_quick' => $log_quick,
+                'tbcs_log_limit' => $next_limit,
+              ];
+              $more_url = add_query_arg($query, admin_url('options-general.php'));
+            ?>
+              <p><a class="button" href="<?php echo esc_url($more_url);?>">Mostrar más (+10)</a></p>
+            <?php endif;?>
         </div>
         <?php
     }
