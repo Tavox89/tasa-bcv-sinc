@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Tasa BCV Sinc.
  * Description: Sincroniza la tasa oficial BCV USD→VES (y opcional EUR→VES) dentro de una ventana horaria. Sólo persiste si cambia por encima de un delta mínimo. Empuja a FOX/WOOCS y expone REST y prueba visual.
- * Version:     1.1.2
+ * Version:     1.1.5
  * Author:      ClubSamsVE – DevOps
  * License:     GPLv2 or later
  */
@@ -229,9 +229,36 @@ final class TBCS_Plugin {
         return ['rate'=>$rate,'cached'=>false];
     }
 
-    /** ====== HTTP a DolarAPI ====== */
+    /** ====== HTTP a DolarAPI / fallback BCV HTML ====== */
     static function fetch_bcv($symbol='USD'){
-        $symbol  = strtoupper($symbol);
+        $symbol = strtoupper($symbol);
+        if ($symbol !== 'USD' && $symbol !== 'EUR') {
+            return new WP_Error('bad_symbol','Use USD o EUR');
+        }
+
+        // EUR no tiene soporte en DolarAPI; vamos directo a HTML BCV.
+        if ($symbol === 'EUR') {
+            $html = self::fetch_bcv_from_bcv_html($symbol);
+            if (is_wp_error($html)) self::log("BCV HTML error $symbol: ".$html->get_error_message());
+            return $html;
+        }
+
+        // USD: 1) API, 2) Fallback HTML BCV.
+        $api = self::fetch_bcv_dolarapi($symbol);
+        if (!is_wp_error($api) && $api > 0) {
+            return $api;
+        } else {
+            self::log("DolarAPI $symbol falló, usando fallback HTML BCV: ".(is_wp_error($api)?$api->get_error_message():'valor vacío'));
+        }
+
+        $html = self::fetch_bcv_from_bcv_html($symbol);
+        if (is_wp_error($html)) {
+            self::log("BCV HTML error $symbol: ".$html->get_error_message());
+        }
+        return $html;
+    }
+
+    private static function fetch_bcv_dolarapi($symbol){
         $base    = 'https://ve.dolarapi.com/v1';
         $endpoint= ($symbol === 'EUR') ? "$base/euros/oficial" : "$base/dolares/oficial";
         $res = wp_remote_get($endpoint, [
@@ -253,7 +280,49 @@ final class TBCS_Plugin {
             self::log("JSON inesperado $symbol: ".$body);
             return new WP_Error('bad_json','JSON inesperado');
         }
-        return (float)$data['promedio']; // VES por 1 USD/EUR
+        $val = (float)$data['promedio']; // VES por 1 USD/EUR
+        if ($val <= 0) {
+            return new WP_Error('bad_value','Promedio vacío');
+        }
+        return $val;
+    }
+
+    private static function fetch_bcv_from_bcv_html($symbol){
+        $url = 'https://www.bcv.org.ve/';
+        $res = wp_remote_get($url, [
+            'timeout' => 12,
+            'headers' => ['User-Agent'=>'tbcs/1.1 (bcv html)'],
+        ]);
+        if (is_wp_error($res)) return $res;
+        $code = wp_remote_retrieve_response_code($res);
+        $body = wp_remote_retrieve_body($res);
+        if ($code !== 200 || !$body) {
+            return new WP_Error('bad_status',"Status $code");
+        }
+
+        $pattern = ($symbol === 'EUR')
+            ? '#<div id="euro"[^>]*>.*?<strong>\s*([0-9\.,]+)\s*</strong>#si'
+            : '#<div id="dolar"[^>]*>.*?<strong>\s*([0-9\.,]+)\s*</strong>#si';
+
+        if (!preg_match($pattern, $body, $m)) {
+            return new WP_Error('parse_fail','No se encontró tasa en HTML BCV');
+        }
+
+        $rate = self::normalize_latam_number($m[1]);
+        if ($rate <= 0) {
+            return new WP_Error('parse_fail','No se pudo interpretar tasa BCV');
+        }
+        return $rate;
+    }
+
+    private static function normalize_latam_number($str){
+        $clean = preg_replace('/[^0-9\.,]/', '', (string)$str);
+        if ($clean === '') return 0;
+        if (strpos($clean, ',') !== false) {
+            $clean = str_replace('.', '', $clean); // quitar separadores de miles
+            $clean = str_replace(',', '.', $clean); // decimal a punto
+        }
+        return (float)$clean;
     }
 
     /** ====== Empuje a FOX/WOOCS (transient estilo FOX) ====== */
