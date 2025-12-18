@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Tasa BCV Sinc.
  * Description: Sincroniza la tasa oficial BCV USD→VES (y opcional EUR→VES) dentro de una ventana horaria. Sólo persiste si cambia por encima de un delta mínimo. Empuja a FOX/WOOCS y expone REST y prueba visual.
- * Version:     1.1.7
+ * Version:     1.1.8
  * Author:      ClubSamsVE – DevOps
  * License:     GPLv2 or later
  */
@@ -357,6 +357,25 @@ final class TBCS_Plugin {
     }
 
     private static function fetch_bcv_from_bcv_html($symbol){
+        $symbol = strtoupper($symbol);
+        $rates = self::fetch_bcv_from_bcv_html_batch([$symbol]);
+        if (is_wp_error($rates)) return $rates;
+        if (!isset($rates[$symbol])) return new WP_Error('parse_fail', "No se pudo obtener tasa BCV ($symbol)");
+        return $rates[$symbol];
+    }
+
+    private static function fetch_bcv_from_bcv_html_batch($symbols){
+        $symbols = array_values(array_unique(array_map('strtoupper', (array)$symbols)));
+        if (empty($symbols)) return new WP_Error('bad_symbol', 'Sin símbolos');
+        foreach ($symbols as $s) {
+            if ($s !== 'USD' && $s !== 'EUR') return new WP_Error('bad_symbol', 'Use USD o EUR');
+        }
+
+        // Memo en-request (evita múltiples descargas en el mismo tick/página).
+        static $memo = [];
+        $memo_key = implode('|', $symbols);
+        if (isset($memo[$memo_key])) return $memo[$memo_key];
+
         $candidates = [
             ['url'=>'https://www.bcv.org.ve/', 'sslverify'=>true],
             // fallback si el servidor no tiene CA actualizada
@@ -369,7 +388,7 @@ final class TBCS_Plugin {
         foreach ($candidates as $c) {
             $res = wp_remote_get($c['url'], [
                 'timeout'   => 12,
-                'headers'   => ['User-Agent'=>'tbcs/1.1 (bcv html)'],
+                'headers'   => ['User-Agent'=>'tbcs/1.1.8 (bcv html)'],
                 'sslverify' => $c['sslverify'],
             ]);
             if (is_wp_error($res)) {
@@ -383,24 +402,37 @@ final class TBCS_Plugin {
                 continue;
             }
 
-            $pattern = ($symbol === 'EUR')
-                ? '#<div id="euro"[^>]*>.*?<strong>\s*([0-9\.,]+)\s*</strong>#si'
-                : '#<div id="dolar"[^>]*>.*?<strong>\s*([0-9\.,]+)\s*</strong>#si';
+            $rates = [];
+            $ok = true;
 
-            if (!preg_match($pattern, $body, $m)) {
-                $errors[] = $c['url'].' => no se encontró tasa';
-                continue;
+            foreach ($symbols as $symbol) {
+                $pattern = ($symbol === 'EUR')
+                    ? '#<div id="euro"[^>]*>.*?<strong>\s*([0-9\.,]+)\s*</strong>#si'
+                    : '#<div id="dolar"[^>]*>.*?<strong>\s*([0-9\.,]+)\s*</strong>#si';
+
+                if (!preg_match($pattern, $body, $m)) {
+                    $errors[] = $c['url']." [$symbol] => no se encontró tasa";
+                    $ok = false;
+                    break;
+                }
+
+                $rate = self::normalize_latam_number($m[1]);
+                if ($rate <= 0) {
+                    $errors[] = $c['url']." [$symbol] => tasa inválida";
+                    $ok = false;
+                    break;
+                }
+                $rates[$symbol] = $rate;
             }
 
-            $rate = self::round_rate(self::normalize_latam_number($m[1]));
-            if ($rate <= 0) {
-                $errors[] = $c['url'].' => tasa inválida';
-                continue;
+            if ($ok) {
+                $memo[$memo_key] = $rates;
+                return $memo[$memo_key];
             }
-            return $rate;
         }
 
-        return new WP_Error('parse_fail','No se pudo obtener tasa BCV: '.implode(' | ', $errors));
+        $memo[$memo_key] = new WP_Error('parse_fail','No se pudo obtener tasa BCV: '.implode(' | ', $errors));
+        return $memo[$memo_key];
     }
 
     private static function normalize_latam_number($str){
@@ -493,8 +525,8 @@ final class TBCS_Plugin {
         if (!self::in_window($now, $o['window_start'], $o['window_end'])) return;
 
         $min_delta = (float)$o['min_delta'];
-        if ($o['enabled_usd']) self::sync_if_changed('USD', $min_delta);
-        if ($o['enabled_eur']) self::sync_if_changed('EUR', $min_delta);
+        if (!empty($o['enabled_usd'])) self::sync_if_changed('USD', $min_delta);
+        if (!empty($o['enabled_eur'])) self::sync_if_changed('EUR', $min_delta);
         update_option('tbcs_last_tick', time(), false);
     }
 
@@ -516,6 +548,11 @@ final class TBCS_Plugin {
             $src = 'bcv';
         }
 
+        return self::sync_if_changed_with_live($symbol, (float)$live, $src, $min_delta);
+    }
+
+    private static function sync_if_changed_with_live($symbol, $live, $src, $min_delta){
+        $o = self::get_opts();
         $saved = self::get_saved_rate($symbol);
         $delta = abs( (float)$live - (float)$saved );
         if ($saved > 0 && $delta < $min_delta) {
@@ -658,6 +695,7 @@ final class TBCS_Plugin {
 
             <style>
             .tbcs-badge{display:inline-block;padding:3px 7px;border-radius:6px;font-size:11px;font-weight:600;line-height:1;color:#0c1a2a;background:#e9eef6;border:1px solid #cfd9e6;}
+            .tbcs-kind-OFF{color:#444;background:#f3f4f6;border-color:#d0d5dd;}
             .tbcs-kind-SYNC{color:#0b4124;background:#d8f1e3;border-color:#b8e1c8;}
             .tbcs-kind-NOCHANGE{color:#5a5a00;background:#f4f3d6;border-color:#e1de9c;}
             .tbcs-kind-FALLBACK{color:#5d2b00;background:#ffe8d6;border-color:#ffc89e;}
@@ -667,6 +705,16 @@ final class TBCS_Plugin {
             .tbcs-kind-INFO{color:#0c1a2a;background:#e9eef6;border-color:#cfd9e6;}
             .tbcs-log-table td, .tbcs-log-table th {vertical-align:top;}
             </style>
+
+            <?php
+              $woocs_currs = self::woocs_get_currencies();
+              $has_eur_currency = is_array($woocs_currs) && isset($woocs_currs['EUR']);
+              if (empty($opts['enabled_eur']) && $has_eur_currency):
+            ?>
+              <div class="notice notice-warning" style="padding:10px;">
+                <p><strong>Atención:</strong> La moneda <code>EUR</code> existe en WOOCS pero <strong>“Activar EUR→VES”</strong> está desactivado. El cron sólo actualizará EUR si lo habilitas.</p>
+              </div>
+            <?php endif; ?>
 
             <div class="notice notice-info" style="padding:10px;">
               <p><strong>Hora del servidor:</strong> <?php echo esc_html(date('Y-m-d H:i:s')); ?> (<?php echo esc_html(date_default_timezone_get()); ?>)</p>
@@ -723,19 +771,26 @@ final class TBCS_Plugin {
                 <thead><tr><th>Símbolo</th><th>Tasa guardada</th><th>Actualizado</th><th>Fuente</th><th>Tasa en vivo (BCV)</th><th>Δ live-saved</th><th>FOX actual</th><th>Δ saved-FOX</th><th>Acciones</th></tr></thead>
                 <tbody>
                 <?php foreach (['USD','EUR'] as $sym):
+                    $is_enabled = ($sym==='EUR') ? !empty($opts['enabled_eur']) : !empty($opts['enabled_usd']);
                     $saved  = ($sym==='EUR') ? $opts['rate_eur'] : $opts['rate_usd'];
                     $stime  = ($sym==='EUR') ? $opts['rate_eur_time'] : $opts['rate_usd_time'];
                     $ssrc   = ($sym==='EUR') ? $opts['rate_src_eur'] : $opts['rate_src_usd'];
+                    $ssrc_display = ($saved ? ($ssrc ?: '—') : '—');
                     $live   = ($sym==='EUR') ? $eur_live : $usd_live;
                     $fox    = self::get_fox_rate($sym);
                     $dl     = (is_wp_error($live) || !$saved) ? '—' : number_format(((float)$live['rate']-(float)$saved),4,'.','');
                     $dsf    = (is_null($fox) || !$saved)      ? '—' : number_format(((float)$saved-(float)$fox),4,'.','');
                 ?>
                   <tr>
-                    <td><strong><?php echo $sym;?></strong></td>
+                    <td>
+                      <strong><?php echo $sym;?></strong>
+                      <?php if (!$is_enabled): ?>
+                        &nbsp;<span class="tbcs-badge tbcs-kind-OFF">OFF</span>
+                      <?php endif; ?>
+                    </td>
                     <td><?php echo esc_html($saved ?: '—');?></td>
                     <td><?php echo $stime ? esc_html( wp_date('Y-m-d H:i',$stime)." ($tz_plugin)" ) : '—';?></td>
-                    <td><?php echo esc_html($ssrc ?: '—');?></td>
+                    <td><?php echo esc_html($ssrc_display);?></td>
                     <td><?php
                       if (is_wp_error($live)) echo '<span style="color:#a00;">ERR '.esc_html($live->get_error_message()).'</span>';
                       else echo esc_html(number_format((float)$live['rate'], 4, '.', '')).($live['cached']?' (cache 5m)':'');
